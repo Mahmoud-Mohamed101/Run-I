@@ -1,0 +1,447 @@
+name: CI Worker Node
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_id:
+        description: 'Worker ID'
+        required: true
+        default: 'generic-worker'
+      restore_source:
+        description: 'repo | artifact | release | all | none'
+        required: true
+        default: 'all'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  processor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      # ============================================================
+      # 1. TAILSCALE
+      # ============================================================
+      - name: Initialize Network
+        uses: tailscale/github-action@v2
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: ${{ github.event.inputs.worker_id }}
+          tags: tag:ci
+          args: --ssh
+
+      # ============================================================
+      # 2. RESTORE (STREAMING + TARGET_USER ONLY + SMART FALLBACK)
+      # ============================================================
+      - name: Fetch Environment State
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
+          REPO_NAME: ${{ secrets.BACKUP_REPO }}
+          ENC_PASS: ${{ secrets.ENCRYPTION_PASS }}
+          RESTORE_SOURCE: ${{ github.event.inputs.restore_source }}
+          TARGET_USER: ${{ github.event.inputs.worker_id }}
+        run: |
+          set -euo pipefail
+          T_RES_START=$(date +%s)
+          mkdir -p /tmp/restore-work
+          cd /tmp/restore-work
+
+          # Create target user BEFORE restore so tar preserves ownership directly
+          if ! id "$TARGET_USER" &>/dev/null; then
+            sudo useradd -m -s /bin/bash "$TARGET_USER"
+            sudo usermod -aG sudo "$TARGET_USER"
+          fi
+
+          if ! command -v pigz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq pigz
+          fi
+
+          CLEAN_TOKEN=$(echo -n "$GH_TOKEN" | tr -d '[:space:]')
+          CLEAN_REPO=$(echo -n "$REPO_NAME" | tr -d '[:space:]')
+          RESTORED=false
+
+          # Stream decrypt + pigz decompress + tar extract directly (zero temp archive on disk)
+          stream_extract() {
+            local pattern="$1"
+            for iter in 100000 10000 1000 1; do
+              if cat $pattern \
+                | openssl enc -aes-256-cbc -d -pbkdf2 -iter "$iter" -pass pass:"$ENC_PASS" 2>/dev/null \
+                | pigz -dc 2>/dev/null \
+                | sudo tar -xf - -C / --overwrite --checkpoint=5000 --checkpoint-action=echo="Extracted %u records..."; then
+                echo "Decrypted & extracted with iter=$iter"
+                return 0
+              fi
+            done
+            echo "All decryption attempts failed for $pattern"
+            return 1
+          }
+
+          if [[ "$RESTORE_SOURCE" == "none" ]]; then
+            echo "Skipping restore (source=none)."
+            exit 0
+          fi
+
+          # --- 1. Artifact ---
+          if [[ "$RESTORE_SOURCE" == "artifact" || "$RESTORE_SOURCE" == "all" ]]; then
+            echo "Checking Artifact..."
+            ART_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
+              --jq '.artifacts | sort_by(.created_at) | last | .id' 2>/dev/null || echo "")
+            if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
+              gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > /tmp/artifact.zip
+              rm -rf /tmp/artifact && unzip -q -o /tmp/artifact.zip -d /tmp/artifact
+              rm -f /tmp/artifact.zip
+              if ls /tmp/artifact/state-part-* 1>/dev/null 2>&1; then
+                if stream_extract "/tmp/artifact/state-part-*"; then
+                  echo "✅ Restored from ARTIFACT in $(($(date +%s) - T_RES_START))s"
+                  RESTORED=true
+                fi
+              elif [ -f /tmp/artifact/state.tar.gz.enc ]; then
+                if stream_extract "/tmp/artifact/state.tar.gz.enc"; then
+                  echo "✅ Restored from ARTIFACT (legacy) in $(($(date +%s) - T_RES_START))s"
+                  RESTORED=true
+                fi
+              fi
+              rm -rf /tmp/artifact
+            fi
+          fi
+
+          # --- 2. Release ---
+          if [[ "$RESTORED" == "false" && ("$RESTORE_SOURCE" == "release" || "$RESTORE_SOURCE" == "all") ]]; then
+            echo "Checking Release..."
+            rm -rf /tmp/release && mkdir -p /tmp/release
+            if gh release download --repo "${{ github.repository }}" \
+                 --pattern 'state-part-*' --dir /tmp/release 2>/dev/null; then
+              if stream_extract "/tmp/release/state-part-*"; then
+                echo "✅ Restored from RELEASE in $(($(date +%s) - T_RES_START))s"
+                RESTORED=true
+              fi
+            elif gh release download --repo "${{ github.repository }}" \
+                 --pattern 'state.tar.gz.enc' --dir /tmp/release 2>/dev/null; then
+              if stream_extract "/tmp/release/state.tar.gz.enc"; then
+                echo "✅ Restored from RELEASE (legacy) in $(($(date +%s) - T_RES_START))s"
+                RESTORED=true
+              fi
+            fi
+            rm -rf /tmp/release
+          fi
+
+          # --- 3. Private Repo ---
+          if [[ "$RESTORED" == "false" && ("$RESTORE_SOURCE" == "repo" || "$RESTORE_SOURCE" == "all") ]]; then
+            echo "Checking Private Repo..."
+            if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
+              if ls state-repo/chunks/state_part_* 1>/dev/null 2>&1; then
+                if stream_extract "state-repo/chunks/state_part_*"; then
+                  echo "✅ Restored from REPO in $(($(date +%s) - T_RES_START))s"
+                  RESTORED=true
+                fi
+              fi
+              rm -rf state-repo
+            fi
+          fi
+
+          if [[ "$RESTORED" == "false" ]]; then
+            echo "⚠️ No backup restored (fresh start or sources empty)."
+          fi
+
+          # --- Post-restore ownership fix ---
+          sudo mkdir -p "/home/$TARGET_USER"
+          sudo chown -R "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER" 2>/dev/null || true
+          echo "Fixed ownership of /home/$TARGET_USER"
+
+      # ============================================================
+      # 3. PAYLOAD
+      # ============================================================
+      - name: Process Workload
+        run: |
+          set -euo pipefail
+          TARGET_USER="${{ github.event.inputs.worker_id }}"
+
+          if ! id "$TARGET_USER" &>/dev/null; then
+            sudo useradd -m -s /bin/bash "$TARGET_USER"
+            sudo usermod -aG sudo "$TARGET_USER"
+          fi
+
+          sudo mkdir -p "/home/$TARGET_USER"
+          sudo chown -R "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER"
+          sudo chmod 755 "/home/$TARGET_USER"
+
+          echo "$TARGET_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/99-$TARGET_USER >/dev/null
+          sudo chmod 0440 /etc/sudoers.d/99-$TARGET_USER
+
+          # Ensure TARGET_USER tools/bins are globally accessible and PATH is set
+          sudo tee /etc/profile.d/99-shared-tools.sh >/dev/null <<EOF
+          export GOPATH="/home/$TARGET_USER/go"
+          export CARGO_HOME="/home/$TARGET_USER/.cargo"
+          export RUSTUP_HOME="/home/$TARGET_USER/.rustup"
+          export PATH="/home/$TARGET_USER/.local/bin:/home/$TARGET_USER/go/bin:/home/$TARGET_USER/.cargo/bin:\$PATH"
+          EOF
+          sudo chmod 644 /etc/profile.d/99-shared-tools.sh
+
+          # Re-link restored Go and pipx/local binaries to /usr/local/bin automatically on boot
+          for bin_dir in "/home/$TARGET_USER/go/bin" "/home/$TARGET_USER/.local/bin"; do
+            if [ -d "$bin_dir" ]; then
+              for bin in "$bin_dir"/*; do
+                [ -f "$bin" ] && sudo ln -sf "$bin" "/usr/local/bin/$(basename "$bin")"
+              done
+            fi
+          done
+
+          if [ -f "/home/$TARGET_USER/.cloud_init" ]; then
+            echo "Launching .cloud_init..."
+            sudo -u "$TARGET_USER" bash "/home/$TARGET_USER/.cloud_init" > /dev/null 2>&1 &
+            WORKLOAD_PID=$!
+            echo "$WORKLOAD_PID" | sudo tee "/home/$TARGET_USER/.cloud_init.pid" >/dev/null
+            echo "Workload PID: $WORKLOAD_PID"
+          else
+            echo "No .cloud_init found, running idle."
+          fi
+
+          MAX_TICKS=$((5 * 60 * 60 / 10))
+          for i in $(seq 1 $MAX_TICKS); do
+            if [ -f /tmp/stop_worker ]; then
+              echo "Stop marker found at tick $i"
+              break
+            fi
+            sleep 10
+          done
+          echo "Workload loop exited after $i ticks (~$((i*10))s)"
+
+      # ============================================================
+      # 4. FINALIZE (TARGET_USER ONLY -> STREAM + RELEASE)
+      # ============================================================
+      - name: Finalize Environment State & Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
+          ENC_PASS: ${{ secrets.ENCRYPTION_PASS }}
+          TARGET_USER: ${{ github.event.inputs.worker_id }}
+        run: |
+          set -euo pipefail
+          T_START=$(date +%s)
+          echo "Finalizing state for /home/$TARGET_USER..."
+
+          if ! command -v pigz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq pigz
+          fi
+
+          if [ -f "/home/$TARGET_USER/.cloud_init.pid" ]; then
+            WORKLOAD_PID=$(sudo cat "/home/$TARGET_USER/.cloud_init.pid" 2>/dev/null || echo "")
+            if [ -n "$WORKLOAD_PID" ] && kill -0 "$WORKLOAD_PID" 2>/dev/null; then
+              echo "Sending SIGINT to workload PID $WORKLOAD_PID"
+              sudo kill -SIGINT "$WORKLOAD_PID" 2>/dev/null || true
+              sleep 10
+            fi
+          fi
+
+          if [ ! -d "/home/$TARGET_USER" ]; then
+            sudo mkdir -p "/home/$TARGET_USER"
+            sudo chown "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER"
+          fi
+
+          rm -rf /tmp/artifact-out /tmp/hash.pipe
+          mkdir -p /tmp/artifact-out
+          mkfifo /tmp/hash.pipe
+          T_STREAM_START=$(date +%s)
+
+          # Start synchronous sha256 reader on the named pipe
+          sha256sum < /tmp/hash.pipe | awk '{print $1}' > /tmp/artifact-out/state.sha256 &
+          HASH_PID=$!
+
+          # Backup ONLY /home/$TARGET_USER (tolerates tar exit code 1 if live files change)
+          (sudo tar -cPf - \
+            --exclude='*/.git' \
+            --exclude='/home/'"$TARGET_USER"'/.omniroute/runtime' \
+            --exclude='/home/'"$TARGET_USER"'/.omniroute/tls-client' \
+            --exclude='/home/'"$TARGET_USER"'/.omniroute/logs' \
+            --exclude='/home/'"$TARGET_USER"'/.omniroute/call_logs' \
+            --exclude='*/node_modules' \
+            --exclude='*/.cache' \
+            /home/"$TARGET_USER" 2>/dev/null || [ $? -eq 1 ]) \
+            | pigz -p "$(nproc)" \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass pass:"$ENC_PASS" \
+            | tee /tmp/hash.pipe \
+            | split -b 1500M -d -a 3 - /tmp/artifact-out/state-part-
+
+          # Wait for sha256sum to finish flushing before reading state.sha256
+          wait $HASH_PID
+          rm -f /tmp/hash.pipe
+
+          cp /tmp/artifact-out/state.sha256 /tmp/state.sha256
+          T_STREAM_END=$(date +%s)
+          echo "LOCAL HASH: $(cat /tmp/state.sha256) (Streamed in $((T_STREAM_END - T_STREAM_START))s)"
+
+          # Upload Release (keep latest 5 releases)
+          T_REL_START=$(date +%s)
+          TAG="state-$(date +%Y%m%d-%H%M%S)"
+          if gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Encrypted State $TAG" \
+              --notes "sha256: $(cat /tmp/state.sha256)"; then
+            for part in /tmp/artifact-out/state-part-* /tmp/artifact-out/state.sha256; do
+              gh release upload "$TAG" "$part" --clobber --repo "${{ github.repository }}"
+            done
+            echo "Release $TAG uploaded in $(($(date +%s) - T_REL_START))s"
+
+            OLD_TAGS=$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName \
+              --jq '[.[] | select(.tagName | startswith("state-")) | .tagName] | sort | reverse | .[5:][]' 2>/dev/null || true)
+            for old_tag in $OLD_TAGS; do
+              gh release delete "$old_tag" --repo "${{ github.repository }}" --yes --cleanup-tag || true
+            done
+          else
+            echo "⚠️ Failed to create release $TAG"
+          fi
+
+      # ============================================================
+      # 5. UPLOAD ARTIFACT
+      # ============================================================
+      - name: Upload Encrypted Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: state-backup
+          path: |
+            /tmp/artifact-out/state-part-*
+            /tmp/artifact-out/state.sha256
+          retention-days: 30
+          compression-level: 0
+
+      # ============================================================
+      # 6. PUSH TO PRIVATE REPO (50MB CHUNKS IN BATCHES)
+      # ============================================================
+      - name: Backup to Private Repo
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
+          REPO_NAME: ${{ secrets.BACKUP_REPO }}
+        run: |
+          set -euo pipefail
+          if [ ! -d /tmp/artifact-out ] || ! ls /tmp/artifact-out/state-part-* 1>/dev/null 2>&1; then
+            echo "No parts found to push to repo."
+            exit 1
+          fi
+
+          mkdir -p /tmp/repo-work
+          cd /tmp/repo-work
+          CLEAN_TOKEN=$(echo -n "$GH_TOKEN" | tr -d '[:space:]')
+          CLEAN_REPO=$(echo -n "$REPO_NAME" | tr -d '[:space:]')
+
+          T_REPO_START=$(date +%s)
+          mkdir -p state-repo/chunks
+          rm -f state-repo/chunks/state_part_*
+          cat /tmp/artifact-out/state-part-* | split -b 50M - state-repo/chunks/state_part_
+          rm -rf /tmp/artifact-out
+
+          cd state-repo
+          if [ ! -d ".git" ]; then
+            git init
+            git branch -m main
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config http.postBuffer 524288000
+
+          git checkout --orphan temp-branch 2>/dev/null || git checkout temp-branch
+          git rm -rf . >/dev/null 2>&1 || true
+
+          REMOTE_URL="https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git"
+          BATCH_SIZE=8
+          FILES=(chunks/state_part_*)
+          TOTAL_FILES=${#FILES[@]}
+
+          for ((i=0; i<TOTAL_FILES; i+=BATCH_SIZE)); do
+            BATCH=("${FILES[@]:i:BATCH_SIZE}")
+            git add "${BATCH[@]}"
+            if [ $((i + BATCH_SIZE)) -ge $TOTAL_FILES ]; then
+              cp /tmp/state.sha256 ./state.sha256
+              git add state.sha256
+            fi
+            git commit -m "Automated State Finalization batch $((i/BATCH_SIZE + 1)) [skip ci]"
+            git branch -M main
+            if [ $i -eq 0 ]; then
+              git push -f "$REMOTE_URL" main
+            else
+              git push "$REMOTE_URL" main
+            fi
+          done
+          echo "Repo pushed ($TOTAL_FILES chunks) in $(($(date +%s) - T_REPO_START))s"
+
+      # ============================================================
+      # 7. COMPARE HASHES
+      # ============================================================
+      - name: Compare Hashes Across Sources
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_PAT }}
+          REPO_NAME: ${{ secrets.BACKUP_REPO }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f /tmp/state.sha256 ]; then
+            echo "❌ /tmp/state.sha256 missing — finalize step failed."
+            exit 1
+          fi
+
+          LOCAL_HASH=$(cat /tmp/state.sha256)
+          CLEAN_TOKEN=$(echo -n "$GH_TOKEN" | tr -d '[:space:]')
+          CLEAN_REPO=$(echo -n "$REPO_NAME" | tr -d '[:space:]')
+
+          rm -rf /tmp/verify-repo
+          if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" /tmp/verify-repo 2>/dev/null \
+             && ls /tmp/verify-repo/chunks/state_part_* 1>/dev/null 2>&1; then
+            REPO_HASH=$(cat /tmp/verify-repo/chunks/state_part_* | sha256sum | awk '{print $1}')
+          else
+            REPO_HASH="MISSING"
+          fi
+
+          ART_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
+            --jq '.artifacts | sort_by(.created_at) | last | .id' 2>/dev/null || echo "")
+          if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
+            gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > /tmp/art.zip
+            rm -rf /tmp/art && unzip -q -o /tmp/art.zip -d /tmp/art
+            if ls /tmp/art/state-part-* 1>/dev/null 2>&1; then
+              ART_HASH=$(cat /tmp/art/state-part-* | sha256sum | awk '{print $1}')
+            elif [ -f /tmp/art/state.tar.gz.enc ]; then
+              ART_HASH=$(sha256sum /tmp/art/state.tar.gz.enc | awk '{print $1}')
+            else
+              ART_HASH="MISSING"
+            fi
+          else
+            ART_HASH="MISSING"
+          fi
+
+          rm -rf /tmp/rel && mkdir -p /tmp/rel
+          if gh release download --repo "${{ github.repository }}" \
+               --pattern 'state-part-*' --dir /tmp/rel 2>/dev/null; then
+            REL_HASH=$(cat /tmp/rel/state-part-* | sha256sum | awk '{print $1}')
+          elif gh release download --repo "${{ github.repository }}" \
+               --pattern 'state.tar.gz.enc' --dir /tmp/rel 2>/dev/null; then
+            REL_HASH=$(sha256sum /tmp/rel/state.tar.gz.enc | awk '{print $1}')
+          else
+            REL_HASH="MISSING"
+          fi
+
+          echo "LOCAL : $LOCAL_HASH"
+          echo "REPO  : $REPO_HASH"
+          echo "ART   : $ART_HASH"
+          echo "REL   : $REL_HASH"
+
+          if [[ "$REPO_HASH" == "MISSING" || "$ART_HASH" == "MISSING" || "$REL_HASH" == "MISSING" ]]; then
+            echo "⚠️ One or more sources are MISSING (upload failure)."
+            exit 1
+          elif [[ "$LOCAL_HASH" == "$REPO_HASH" && "$LOCAL_HASH" == "$ART_HASH" && "$LOCAL_HASH" == "$REL_HASH" ]]; then
+            echo "✅ All sources match."
+          else
+            echo "❌ CONTENT MISMATCH (corrupted data)."
+            exit 1
+          fi
+
+      # ============================================================
+      # 8. CLEANUP
+      # ============================================================
+      - name: Cleanup Temporary Files
+        if: always()
+        run: |
+          rm -rf /tmp/artifact-out /tmp/state.sha256 /tmp/art /tmp/art.zip /tmp/rel /tmp/verify-repo /tmp/restore-work /tmp/repo-work /tmp/hash.pipe
