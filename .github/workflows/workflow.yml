@@ -11,6 +11,10 @@ on:
         description: 'repo | artifact | release | all | none'
         required: true
         default: 'all'
+      max_age_hours:
+        description: 'Max backup age in hours before skipping restore (0 = no limit)'
+        required: true
+        default: '48'
 
 permissions:
   contents: write
@@ -34,7 +38,7 @@ jobs:
           args: --ssh
 
       # ============================================================
-      # 2. RESTORE (STREAMING + TARGET_USER ONLY + SMART FALLBACK)
+      # 2. RESTORE (NEWEST-FIRST + FRESHNESS GUARD + HASH CHECK)
       # ============================================================
       - name: Fetch Environment State
         env:
@@ -42,10 +46,12 @@ jobs:
           REPO_NAME: ${{ secrets.BACKUP_REPO }}
           ENC_PASS: ${{ secrets.ENCRYPTION_PASS }}
           RESTORE_SOURCE: ${{ github.event.inputs.restore_source }}
+          MAX_AGE_HOURS: ${{ github.event.inputs.max_age_hours }}
           TARGET_USER: ${{ github.event.inputs.worker_id }}
         run: |
           set -euo pipefail
           T_RES_START=$(date +%s)
+          NOW_TS=$(date +%s)
           mkdir -p /tmp/restore-work
           cd /tmp/restore-work
 
@@ -59,13 +65,31 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq pigz
           fi
 
+          if [[ "$RESTORE_SOURCE" == "none" ]]; then
+            echo "Skipping restore (source=none)."
+            exit 0
+          fi
+
           CLEAN_TOKEN=$(echo -n "$GH_TOKEN" | tr -d '[:space:]')
           CLEAN_REPO=$(echo -n "$REPO_NAME" | tr -d '[:space:]')
           RESTORED=false
 
-          # Stream decrypt + pigz decompress + tar extract directly (zero temp archive on disk)
-          stream_extract() {
+          # Verify sha256 (if hash file exists) + stream decrypt & extract
+          verify_and_extract() {
             local pattern="$1"
+            local hash_file="${2:-}"
+
+            if [[ -n "$hash_file" && -f "$hash_file" ]]; then
+              local expected actual
+              expected=$(tr -d '[:space:]' < "$hash_file")
+              actual=$(cat $pattern | sha256sum | awk '{print $1}')
+              if [[ -n "$expected" && "$expected" != "$actual" ]]; then
+                echo "❌ Hash mismatch! Expected: $expected | Actual: $actual — skipping corrupted backup."
+                return 1
+              fi
+              echo "✅ Hash verified: $actual"
+            fi
+
             for iter in 100000 10000 1000 1; do
               if cat $pattern \
                 | openssl enc -aes-256-cbc -d -pbkdf2 -iter "$iter" -pass pass:"$ENC_PASS" 2>/dev/null \
@@ -79,71 +103,139 @@ jobs:
             return 1
           }
 
-          if [[ "$RESTORE_SOURCE" == "none" ]]; then
-            echo "Skipping restore (source=none)."
-            exit 0
+          # --- Discover timestamps across all requested sources ---
+          ART_ID=""
+          ART_TS=0
+          if [[ "$RESTORE_SOURCE" == "artifact" || "$RESTORE_SOURCE" == "all" ]]; then
+            ART_JSON=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
+              --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last // empty' 2>/dev/null || echo "")
+            ART_ID=$(echo "$ART_JSON" | jq -r '.id // empty')
+            ART_DATE=$(echo "$ART_JSON" | jq -r '.created_at // empty')
+            if [[ -n "$ART_ID" && "$ART_ID" != "null" && -n "$ART_DATE" ]]; then
+              ART_TS=$(date -d "$ART_DATE" +%s 2>/dev/null || echo 0)
+            fi
           fi
 
-          # --- 1. Artifact ---
-          if [[ "$RESTORE_SOURCE" == "artifact" || "$RESTORE_SOURCE" == "all" ]]; then
-            echo "Checking Artifact..."
-            ART_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?name=state-backup" \
-              --jq '.artifacts | sort_by(.created_at) | last | .id' 2>/dev/null || echo "")
-            if [[ -n "$ART_ID" && "$ART_ID" != "null" ]]; then
+          REL_TAG=""
+          REL_TS=0
+          if [[ "$RESTORE_SOURCE" == "release" || "$RESTORE_SOURCE" == "all" ]]; then
+            REL_JSON=$(gh release list --repo "${{ github.repository }}" --limit 20 --json tagName,createdAt,isDraft \
+              --jq '[.[] | select(.tagName | startswith("state-")) | select(.isDraft == false)] | sort_by(.createdAt) | last // empty' 2>/dev/null || echo "")
+            REL_TAG=$(echo "$REL_JSON" | jq -r '.tagName // empty')
+            REL_DATE=$(echo "$REL_JSON" | jq -r '.createdAt // empty')
+            if [[ -n "$REL_TAG" && "$REL_TAG" != "null" && -n "$REL_DATE" ]]; then
+              REL_TS=$(date -d "$REL_DATE" +%s 2>/dev/null || echo 0)
+            fi
+          fi
+
+          REPO_TS=0
+          if [[ "$RESTORE_SOURCE" == "repo" || "$RESTORE_SOURCE" == "all" ]]; then
+            REPO_DATE=$(gh api "repos/${{ github.repository_owner }}/${CLEAN_REPO}/commits/main" \
+              --jq '.commit.committer.date // empty' 2>/dev/null || echo "")
+            if [[ -n "$REPO_DATE" && "$REPO_DATE" != "null" ]]; then
+              REPO_TS=$(date -d "$REPO_DATE" +%s 2>/dev/null || echo 0)
+            fi
+          fi
+
+          # Sort available sources from NEWEST to OLDEST
+          CANDIDATES=""
+          [[ "$ART_TS" -gt 0 ]]  && CANDIDATES+="${ART_TS} artifact"$'\n'
+          [[ "$REL_TS" -gt 0 ]]  && CANDIDATES+="${REL_TS} release"$'\n'
+          [[ "$REPO_TS" -gt 0 ]] && CANDIDATES+="${REPO_TS} repo"$'\n'
+
+          SORTED_SOURCES=$(printf "%s" "$CANDIDATES" | grep -v '^$' | sort -rn || true)
+
+          if [[ -z "$SORTED_SOURCES" ]]; then
+            echo "⚠️ No backups found in requested source(s): $RESTORE_SOURCE"
+          else
+            echo "=== Available Backups (Newest First) ==="
+            echo "$SORTED_SOURCES" | while read -r ts src; do
+              echo "  - $src : $(date -u -d @"$ts" '+%Y-%m-%d %H:%M:%S UTC') ($(((NOW_TS - ts) / 3600))h ago)"
+            done
+          fi
+
+          # Local timestamp guard (prevents overwriting newer local state)
+          LOCAL_TS=0
+          if [ -f "/home/$TARGET_USER/.last_state_ts" ]; then
+            LOCAL_TS=$(tr -d '[:space:]' < "/home/$TARGET_USER/.last_state_ts" 2>/dev/null || echo 0)
+          fi
+
+          # --- Try restoring from newest valid source ---
+          while read -r SRC_TS SRC_NAME; do
+            [[ -z "$SRC_NAME" ]] && continue
+            AGE_SEC=$((NOW_TS - SRC_TS))
+            AGE_HOURS=$((AGE_SEC / 3600))
+
+            # Freshness check
+            if [[ "$MAX_AGE_HOURS" -gt 0 ]] && [[ "$AGE_SEC" -gt $((MAX_AGE_HOURS * 3600)) ]]; then
+              echo "⏭️ Skipping [$SRC_NAME]: backup is too old (${AGE_HOURS}h > max ${MAX_AGE_HOURS}h)."
+              continue
+            fi
+
+            # Local newer state check
+            if [[ "$LOCAL_TS" -ge "$SRC_TS" ]]; then
+              echo "⏭️ Skipping [$SRC_NAME]: local state ($LOCAL_TS) is already newer than or equal to backup ($SRC_TS)."
+              continue
+            fi
+
+            echo "Attempting restore from newest valid source: [$SRC_NAME] (${AGE_HOURS}h old)..."
+
+            if [[ "$SRC_NAME" == "artifact" ]]; then
               gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > /tmp/artifact.zip
               rm -rf /tmp/artifact && unzip -q -o /tmp/artifact.zip -d /tmp/artifact
               rm -f /tmp/artifact.zip
               if ls /tmp/artifact/state-part-* 1>/dev/null 2>&1; then
-                if stream_extract "/tmp/artifact/state-part-*"; then
+                if verify_and_extract "/tmp/artifact/state-part-*" "/tmp/artifact/state.sha256"; then
                   echo "✅ Restored from ARTIFACT in $(($(date +%s) - T_RES_START))s"
                   RESTORED=true
                 fi
               elif [ -f /tmp/artifact/state.tar.gz.enc ]; then
-                if stream_extract "/tmp/artifact/state.tar.gz.enc"; then
+                if verify_and_extract "/tmp/artifact/state.tar.gz.enc" "/tmp/artifact/state.sha256"; then
                   echo "✅ Restored from ARTIFACT (legacy) in $(($(date +%s) - T_RES_START))s"
                   RESTORED=true
                 fi
               fi
               rm -rf /tmp/artifact
-            fi
-          fi
 
-          # --- 2. Release ---
-          if [[ "$RESTORED" == "false" && ("$RESTORE_SOURCE" == "release" || "$RESTORE_SOURCE" == "all") ]]; then
-            echo "Checking Release..."
-            rm -rf /tmp/release && mkdir -p /tmp/release
-            if gh release download --repo "${{ github.repository }}" \
-                 --pattern 'state-part-*' --dir /tmp/release 2>/dev/null; then
-              if stream_extract "/tmp/release/state-part-*"; then
-                echo "✅ Restored from RELEASE in $(($(date +%s) - T_RES_START))s"
-                RESTORED=true
-              fi
-            elif gh release download --repo "${{ github.repository }}" \
-                 --pattern 'state.tar.gz.enc' --dir /tmp/release 2>/dev/null; then
-              if stream_extract "/tmp/release/state.tar.gz.enc"; then
-                echo "✅ Restored from RELEASE (legacy) in $(($(date +%s) - T_RES_START))s"
-                RESTORED=true
-              fi
-            fi
-            rm -rf /tmp/release
-          fi
-
-          # --- 3. Private Repo ---
-          if [[ "$RESTORED" == "false" && ("$RESTORE_SOURCE" == "repo" || "$RESTORE_SOURCE" == "all") ]]; then
-            echo "Checking Private Repo..."
-            if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
-              if ls state-repo/chunks/state_part_* 1>/dev/null 2>&1; then
-                if stream_extract "state-repo/chunks/state_part_*"; then
-                  echo "✅ Restored from REPO in $(($(date +%s) - T_RES_START))s"
+            elif [[ "$SRC_NAME" == "release" ]]; then
+              rm -rf /tmp/release && mkdir -p /tmp/release
+              gh release download "$REL_TAG" --repo "${{ github.repository }}" \
+                --pattern 'state.sha256' --dir /tmp/release 2>/dev/null || true
+              if gh release download "$REL_TAG" --repo "${{ github.repository }}" \
+                   --pattern 'state-part-*' --dir /tmp/release 2>/dev/null; then
+                if verify_and_extract "/tmp/release/state-part-*" "/tmp/release/state.sha256"; then
+                  echo "✅ Restored from RELEASE ($REL_TAG) in $(($(date +%s) - T_RES_START))s"
+                  RESTORED=true
+                fi
+              elif gh release download "$REL_TAG" --repo "${{ github.repository }}" \
+                   --pattern 'state.tar.gz.enc' --dir /tmp/release 2>/dev/null; then
+                if verify_and_extract "/tmp/release/state.tar.gz.enc" "/tmp/release/state.sha256"; then
+                  echo "✅ Restored from RELEASE ($REL_TAG, legacy) in $(($(date +%s) - T_RES_START))s"
                   RESTORED=true
                 fi
               fi
+              rm -rf /tmp/release
+
+            elif [[ "$SRC_NAME" == "repo" ]]; then
               rm -rf state-repo
+              if git clone --depth 1 "https://x-access-token:${CLEAN_TOKEN}@github.com/${{ github.repository_owner }}/${CLEAN_REPO}.git" state-repo 2>/dev/null; then
+                if ls state-repo/chunks/state_part_* 1>/dev/null 2>&1; then
+                  if verify_and_extract "state-repo/chunks/state_part_*" "state-repo/state.sha256"; then
+                    echo "✅ Restored from REPO in $(($(date +%s) - T_RES_START))s"
+                    RESTORED=true
+                  fi
+                fi
+                rm -rf state-repo
+              fi
             fi
-          fi
+
+            if [[ "$RESTORED" == "true" ]]; then
+              break
+            fi
+          done <<< "$SORTED_SOURCES"
 
           if [[ "$RESTORED" == "false" ]]; then
-            echo "⚠️ No backup restored (fresh start or sources empty)."
+            echo "⚠️ No recent valid backup restored (starting with current/fresh state)."
           fi
 
           # --- Post-restore ownership fix ---
@@ -240,6 +332,10 @@ jobs:
             sudo mkdir -p "/home/$TARGET_USER"
             sudo chown "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER"
           fi
+
+          # Record exact backup creation timestamp inside user home
+          date +%s | sudo tee "/home/$TARGET_USER/.last_state_ts" >/dev/null
+          sudo chown "$TARGET_USER:$TARGET_USER" "/home/$TARGET_USER/.last_state_ts"
 
           rm -rf /tmp/artifact-out /tmp/hash.pipe
           mkdir -p /tmp/artifact-out
